@@ -414,7 +414,7 @@ enum JobCommand {
     #[command(
         about = "Print a finished job's stdout",
         long_about = "Exit 2 while the job is running. Exit 3 when the supervisor \
-            is gone without a recorded exit (a lost job). `job wait` returns 0 \
+            is gone without a recorded exit (a lost job). `job wait` returns 1 \
             for that same job. Refuses a symlink. After queued messages, this is \
             the last turn's answer.",
         after_long_help = "Examples:\n  crew job result demo"
@@ -453,8 +453,8 @@ enum JobCommand {
         about = "Block until the named jobs finish, a time limit passes, or one stalls",
         override_usage = "crew job wait [OPTIONS] <NAME>... [MINUTES]",
         long_about = "Exit with the job's code. A stopped job returns 130. \
-            A skipped job returns 1. A lost job has no recorded exit and returns 0 \
-            (`job result` exits 3). An unknown name is exit 2. --timeout expiring is exit 4.\n\
+            A skipped job returns 1. A lost job has no recorded exit: it returns 1 \
+            and stderr says it was lost (`job result` exits 3). An unknown name is exit 2. --timeout expiring is exit 4.\n\
             \n\
             A trailing whole number is a time limit in MINUTES for the whole wait, even \
             when a job has that name. Exit 90 when it passes. Exit 91 when a running \

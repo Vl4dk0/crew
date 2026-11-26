@@ -735,8 +735,12 @@ pub fn wait(
                 } else {
                     let mut code = match status {
                         Status::Stopped => 130,
-                        Status::Skipped => rec.exit_code.unwrap_or(1),
-                        _ => rec.exit_code.unwrap_or(0),
+                        Status::Lost => {
+                            crate::errln!("[crew] {name} was lost: no exit recorded");
+                            1
+                        }
+                        // Every other finished status has a recorded exit.
+                        _ => rec.exit_code.unwrap_or(1),
                     };
                     if matches!(code, EXIT_TIME_PASSED | EXIT_STALLED) {
                         crate::errln!("[crew] {name} exited {code}; wait returns 1");

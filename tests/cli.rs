@@ -559,6 +559,8 @@ fn after_skips_cascade_across_failure_limit_timeout_stop_and_lost() {
     assert_eq!(show_xb["status"], "skipped");
     let r_xb = show_xb["skip_reason"].as_str().unwrap();
     assert!(r_xb.contains("xa") && r_xb.contains("lost"), "{r_xb}");
+    let w_xa = env.run_with_stdin(&["job", "wait", "xa"], None);
+    assert_eq!(w_xa.status.code(), Some(1));
 
     assert!(
         !never_ran.exists(),
