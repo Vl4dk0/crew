@@ -4,6 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 const CREW_BIN: &str = env!("CARGO_BIN_EXE_crew");
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -672,4 +673,62 @@ fn grok_mid_run_usage_limit_exits_75_and_skips_after() {
     assert_eq!(fail.status.code(), Some(1));
     let fail_err = String::from_utf8_lossy(&fail.stderr);
     assert!(!fail_err.contains("usage limit:"), "{fail_err}");
+}
+
+#[test]
+fn wait_wakes_on_time_limit_and_stall_and_leaves_jobs_running() {
+    let env = TestEnv::new("wait-wake");
+    let tool = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"make"}}]}}"#;
+    // Exit 90 is also wait's own "time limit passed", so the job's 90 must not leak.
+    env.write_script(
+        "grok",
+        &format!(
+            "echo '{tool}'\nwhile [ ! -f '{}' ]; do sleep 0.1; done\nexit 90",
+            env.root.join("release").display()
+        ),
+    );
+    for args in [
+        &["job", "run", "a", "grok", "go"][..],
+        &["job", "run", "b", "grok", "--after", "a", "go"][..],
+    ] {
+        assert!(env.run_with_stdin(args, None).status.success());
+    }
+    let steps = env.run_dir("a").join("steps");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !steps.is_file() {
+        assert!(Instant::now() < deadline, "no step written");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let wait = |args: &[&str]| {
+        let out = env.run_with_stdin(&[&["job", "wait"], args].concat(), None);
+        (
+            out.status.code().unwrap(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+
+    let (code, text) = wait(&["a", "b", "0"]);
+    assert_eq!(code, 90, "{text}");
+    assert!(text.contains("a: running"), "{text}");
+    assert!(text.contains("tool  Bash  make"), "{text}");
+    assert!(text.contains("b: waiting"), "{text}");
+
+    let step_at = |at: SystemTime| {
+        let file = fs::File::options().write(true).open(&steps).unwrap();
+        file.set_modified(at).unwrap();
+    };
+    step_at(SystemTime::now() - Duration::from_secs(16 * 60));
+    // The stall outlives one wake: a second call reports it again.
+    for _ in 0..2 {
+        let (code, text) = wait(&["b", "a", "10"]);
+        assert_eq!(code, 91, "{text}");
+        assert!(text.contains("a: stalled, no new step for 16m"), "{text}");
+        assert!(text.contains("b: waiting"), "{text}");
+    }
+
+    step_at(SystemTime::now());
+    fs::write(env.root.join("release"), "").unwrap();
+    assert_eq!(wait(&["a", "10"]), (1, String::new()));
+    let result = env.run_with_stdin(&["job", "result", "a"], None);
+    assert_eq!(result.status.code(), Some(90));
 }

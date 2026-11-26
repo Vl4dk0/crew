@@ -105,23 +105,21 @@ pub fn parse_iso_time(s: &str) -> Option<SystemTime> {
 fn format_age(created_at: &str) -> String {
     if let Some(t) = parse_iso_time(created_at) {
         if let Ok(elapsed) = SystemTime::now().duration_since(t) {
-            let secs = elapsed.as_secs();
-            if secs < 60 {
-                return format!("{}s", secs);
-            }
-            let mins = secs / 60;
-            if mins < 60 {
-                return format!("{}m", mins);
-            }
-            let hours = mins / 60;
-            if hours < 24 {
-                return format!("{}h", hours);
-            }
-            let days = hours / 24;
-            return format!("{}d", days);
+            return format_span(elapsed);
         }
     }
     "?".to_string()
+}
+
+/// One unit, rounded down: `42s`, `16m`, `3h`, `2d`.
+fn format_span(span: Duration) -> String {
+    let secs = span.as_secs();
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86400 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86400),
+    }
 }
 
 /// Drop the prompt. Tier and effort stay, because the supervisor re-execs them.
@@ -624,7 +622,85 @@ pub fn peek(name: &str) -> Result<i32, Error> {
     Ok(0)
 }
 
-pub fn wait(names: &[String], any: bool, timeout_secs: Option<u64>) -> Result<i32, Error> {
+/// A running job with no new step for this long wakes `wait`.
+const STALL_AFTER: Duration = Duration::from_secs(15 * 60);
+/// Exit codes of `wait` itself. A job's own 90 or 91 is returned as 1.
+const EXIT_TIME_PASSED: i32 = 90;
+const EXIT_STALLED: i32 = 91;
+
+/// A job `wait` is blocked on, as it looked on the last poll.
+struct Unfinished {
+    record: RunRecord,
+    status: Status,
+    /// Time since the last step, or since the start when there is none.
+    quiet: Duration,
+}
+
+impl Unfinished {
+    fn new(record: RunRecord, status: Status) -> Self {
+        let last_step = fs::symlink_metadata(run_dir(&record.name).join("steps"))
+            .and_then(|meta| meta.modified())
+            .ok();
+        let quiet = last_step.map_or_else(
+            || since(record.started_at.as_ref().unwrap_or(&record.created_at)),
+            |at| at.elapsed().unwrap_or_default(),
+        );
+        Self {
+            record,
+            status,
+            quiet,
+        }
+    }
+
+    fn stalled(&self) -> bool {
+        self.status == Status::Running && self.quiet >= STALL_AFTER
+    }
+
+    fn print(&self) -> Result<(), Error> {
+        let name = &self.record.name;
+        if self.status == Status::Waiting {
+            crate::outln!(
+                "{name}: waiting {} for {}",
+                format_span(since(&self.record.created_at)),
+                self.record.after.as_deref().unwrap_or("?")
+            );
+            return Ok(());
+        }
+        let ran = format_span(since(
+            self.record
+                .started_at
+                .as_ref()
+                .unwrap_or(&self.record.created_at),
+        ));
+        let steps = tail_lines(&run_dir(name).join("steps"), 5)?;
+        let quiet = format_span(self.quiet);
+        if self.stalled() {
+            crate::outln!("{name}: stalled, no new step for {quiet} (running {ran})");
+        } else if steps.is_empty() {
+            crate::outln!("{name}: running {ran}, no step yet");
+        } else {
+            crate::outln!("{name}: running {ran}, last step {quiet} ago");
+        }
+        for step in steps.lines() {
+            crate::outln!("  {step}");
+        }
+        Ok(())
+    }
+}
+
+fn since(iso: &str) -> Duration {
+    parse_iso_time(iso)
+        .and_then(|at| at.elapsed().ok())
+        .unwrap_or_default()
+}
+
+/// Block until the jobs finish, the time limit passes, or one stalls. Never stops a job.
+pub fn wait(
+    names: &[String],
+    minutes: Option<u64>,
+    any: bool,
+    timeout_secs: Option<u64>,
+) -> Result<i32, Error> {
     if names.is_empty() {
         return Ok(0);
     }
@@ -636,23 +712,31 @@ pub fn wait(names: &[String], any: bool, timeout_secs: Option<u64>) -> Result<i3
     }
 
     let start = Instant::now();
+    let limit = minutes.map(|m| Duration::from_secs(m.saturating_mul(60)));
     let timeout = timeout_secs.map(Duration::from_secs);
 
     let mut pending: Vec<String> = names.to_vec();
     let mut done: Vec<(String, i32)> = Vec::new();
 
     loop {
+        let mut unfinished = Vec::new();
         let mut i = 0;
         while i < pending.len() {
             let name = &pending[i];
             if let Ok(mut rec) = load_record(name) {
                 let status = status_of_job(name, &mut rec);
-                if !matches!(status, Status::Running | Status::Waiting) {
-                    let code = match status {
+                if matches!(status, Status::Running | Status::Waiting) {
+                    unfinished.push(Unfinished::new(rec, status));
+                } else {
+                    let mut code = match status {
                         Status::Stopped => 130,
                         Status::Skipped => rec.exit_code.unwrap_or(1),
                         _ => rec.exit_code.unwrap_or(0),
                     };
+                    if matches!(code, EXIT_TIME_PASSED | EXIT_STALLED) {
+                        crate::errln!("[crew] {name} exited {code}; wait returns 1");
+                        code = 1;
+                    }
 
                     if any {
                         crate::outln!("{}", name);
@@ -677,6 +761,21 @@ pub fn wait(names: &[String], any: bool, timeout_secs: Option<u64>) -> Result<i3
                 }
             }
             return Ok(0);
+        }
+
+        let wake = if unfinished.iter().any(Unfinished::stalled) {
+            Some((EXIT_STALLED, "a job stalled"))
+        } else if limit.is_some_and(|limit| start.elapsed() >= limit) {
+            Some((EXIT_TIME_PASSED, "time limit passed"))
+        } else {
+            None
+        };
+        if let Some((code, reason)) = wake {
+            for job in &unfinished {
+                job.print()?;
+            }
+            crate::errln!("[crew] {reason}; unfinished jobs keep running");
+            return Ok(code);
         }
 
         if let Some(limit) = timeout {
@@ -955,7 +1054,12 @@ mod tests {
 
     #[test]
     fn wait_on_nonexistent_run_returns_exit_2() {
-        let res = wait(&["nonexistent_xyz_run_12345".to_string()], false, Some(1));
+        let res = wait(
+            &["nonexistent_xyz_run_12345".to_string()],
+            None,
+            false,
+            Some(1),
+        );
         assert!(res.is_err());
         let err = res.unwrap_err();
         assert_eq!(err.code, 2);

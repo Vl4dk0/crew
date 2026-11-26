@@ -22,6 +22,7 @@ use crate::tier::{self, Tier};
         \n\
         Run exit codes: 0 ok, 75 usage/quota/rate/credit limit, 124 timeout, \
         125 denied tool or incomplete run, 127 CLI missing.\n\
+        `job wait` exits 90 when its time limit passes and 91 when a job stalls.\n\
         \n\
         `crew help <command>` and `<command> --help` print the same text.\n\
         \n\
@@ -449,17 +450,25 @@ enum JobCommand {
         name: String,
     },
     #[command(
-        about = "Block until the named jobs finish",
+        about = "Block until the named jobs finish, a time limit passes, or one stalls",
+        override_usage = "crew job wait [OPTIONS] <NAME>... [MINUTES]",
         long_about = "Exit with the job's code. A stopped job returns 130. \
             A skipped job returns 1. A lost job has no recorded exit and returns 0 \
-            (`job result` exits 3). An unknown name is exit 2. --timeout expiring is exit 4.",
+            (`job result` exits 3). An unknown name is exit 2. --timeout expiring is exit 4.\n\
+            \n\
+            A trailing whole number is a time limit in MINUTES for the whole wait, even \
+            when a job has that name. Exit 90 when it passes. Exit 91 when a running \
+            job has written no step for 15 minutes. Both print each unfinished job's \
+            run time and last 5 steps, and leave the jobs running. A job's own exit \
+            90 or 91 is returned as 1.",
         after_long_help = "Examples:\n  \
             crew job wait demo\n  \
+            crew job wait demo 120\n  \
             crew job wait one two --any\n  \
             crew job wait demo --timeout 600"
     )]
     Wait {
-        /// One or more job names.
+        /// One or more job names, then an optional time limit in minutes.
         #[arg(value_name = "NAME")]
         names: Vec<String>,
         /// Return when the first named job finishes, and print that name.
@@ -640,14 +649,15 @@ fn dispatch_job(args: JobArgs) -> Result<i32, Error> {
         JobCommand::Log { name, lines } => job::log(&name, lines),
         JobCommand::Peek { name } => job::peek(&name),
         JobCommand::Wait {
-            names,
+            mut names,
             any,
             timeout,
         } => {
+            let minutes = take_minutes(&mut names)?;
             if names.is_empty() {
                 return Err(Error::new(2, "job wait needs at least one name"));
             }
-            job::wait(&names, any, timeout)
+            job::wait(&names, minutes, any, timeout)
         }
         JobCommand::Resume { name, prompt } => {
             let prompt = match prompt.as_slice() {
@@ -663,6 +673,18 @@ fn dispatch_job(args: JobArgs) -> Result<i32, Error> {
         JobCommand::Queue { name, message } => job::queue(&name, &message),
         JobCommand::Steer { name, message } => job::steer(&name, &message),
     }
+}
+
+/// The trailing whole number of `job wait`, which wins over a job of that name.
+fn take_minutes(names: &mut Vec<String>) -> Result<Option<u64>, Error> {
+    let Some(last) =
+        names.pop_if(|last| !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
+    else {
+        return Ok(None);
+    };
+    last.parse()
+        .map(Some)
+        .map_err(|_| Error::new(2, format!("time limit {last} is too large")))
 }
 
 /// Flags on provider invocations that consume the following token as a value.
