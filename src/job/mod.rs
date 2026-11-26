@@ -607,12 +607,7 @@ pub fn peek(name: &str) -> Result<i32, Error> {
         return Err(Error::new(2, format!("run {name} does not exist")));
     }
     let mut rec = load_record(name)?;
-    let ok = if matches!(rec.provider.as_str(), "gemini" | "agy" | "antigravity") {
-        crate::outln!("agy writes no live steps; see the answer when the job ends")
-    } else {
-        crate::out!("{}", tail_lines(&run_dir(name).join("steps"), 15)?)
-    };
-    if !ok {
+    if !crate::out!("{}", tail_lines(&run_dir(name).join("steps"), 15)?) {
         return Ok(0);
     }
     let status = status_of_job(name, &mut rec);

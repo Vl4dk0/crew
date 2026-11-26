@@ -13,8 +13,8 @@ use crate::id::Provider;
 use crate::tier;
 
 use super::proc::{
-    self, KillStyle, Report, StdioKind, USAGE_LIMIT_EXIT, code_or_one, looks_like_usage_limit,
-    map_effort, py_display, py_truthy, shown, take_prompt, usage_limit_line,
+    self, KillStyle, Report, USAGE_LIMIT_EXIT, code_or_one, looks_like_usage_limit, map_effort,
+    py_display, py_truthy, shown, take_prompt, usage_limit_line,
 };
 
 pub fn run(invocation: &Invocation) -> Result<i32, Error> {
@@ -57,7 +57,6 @@ pub fn run(invocation: &Invocation) -> Result<i32, Error> {
                 &argv,
                 invocation.cwd.as_deref(),
                 timeout,
-                StdioKind::Piped,
                 KillStyle::TermThenKill,
                 &mut watch,
             )

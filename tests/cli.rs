@@ -732,3 +732,66 @@ fn wait_wakes_on_time_limit_and_stall_and_leaves_jobs_running() {
     let result = env.run_with_stdin(&["job", "result", "a"], None);
     assert_eq!(result.status.code(), Some(90));
 }
+
+/// Stands in for `agy -p <prompt> --output-format stream-json`, one outcome per prompt.
+const AGY_STUB: &str = r#"
+echo '{"event":"init","conversation_id":"conv-1","init":{}}'
+tool() { echo "{\"event\":\"step_update\",\"step_update\":{\"step_index\":2,\"state\":\"$1\",\"step_type\":\"tool\",\"tool_name\":\"run_command\",\"tool_info\":{\"parameters\":{\"CommandLine\":\"echo probe\",\"Cwd\":\"/tmp\"}}}}"; }
+result() { echo "{\"event\":\"result\",\"result\":{$1}}"; }
+case "$2" in
+  OK)
+    tool ACTIVE
+    tool DONE
+    echo '{"event":"step_update","step_update":{"step_index":9,"state":"ACTIVE","step_type":"subagent","tool_name":"invoke_subagent","subagent_info":{"subagents":[{"type_name":"self","role":"Child Runner","initial_prompt":"run"}]}}}'
+    result '"status":"SUCCESS","response":"pong"' ;;
+  LIMIT)
+    echo 'AGY_ERROR: {"short_error":"quota","status":"RESOURCE_EXHAUSTED"}' >&2
+    result '"status":"ERROR","response":"","error":"You have exhausted your quota on this model.","finished_reason":"error"'
+    exit 3 ;;
+  PARTIAL)
+    echo 'AGY_ERROR: {"short_error":"stream broke","status":"UNAVAILABLE"}' >&2
+    result '"status":"ERROR","response":"half","error":"stream broke","finished_reason":"error"'
+    exit 3 ;;
+  DENIED)
+    echo 'jetski: no output produced — a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied.' >&2
+    result '"status":"SUCCESS","response":""' ;;
+  SLEEP)
+    echo '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"half"}}'
+    sleep 30 ;;
+esac
+"#;
+
+#[test]
+fn gemini_job_records_steps_and_keeps_failure_exit_codes() {
+    let env = TestEnv::new("gemini-stream");
+    env.write_script("agy", AGY_STUB);
+
+    let started = env.run_with_stdin(&["job", "run", "g", "gemini", "OK"], None);
+    assert!(started.status.success());
+    let done = env.run_with_stdin(&["job", "wait", "g"], None);
+    assert_eq!(done.status.code(), Some(0));
+    let peek = env.run_with_stdin(&["job", "peek", "g"], None);
+    let peek = String::from_utf8_lossy(&peek.stdout);
+    assert_eq!(peek.matches("tool  run_command  echo probe").count(), 1);
+    assert!(
+        peek.contains("tool  invoke_subagent  Child Runner"),
+        "{peek}"
+    );
+    assert!(peek.contains("say  pong"), "{peek}");
+    let record = fs::read_to_string(env.run_dir("g").join("run.json")).unwrap();
+    assert!(record.contains("conv-1"), "{record}");
+
+    for (prompt, code, stdout, stderr) in [
+        ("LIMIT", 75, "", "[crew] gemini usage limit:"),
+        ("PARTIAL", 3, "half", "AGY_ERROR"),
+        ("DENIED", 125, "", "auto-denied by headless"),
+        ("SLEEP", 124, "half", "timed out after 1s"),
+    ] {
+        let out = env.run_with_stdin(&["gemini", "-t", "1", prompt], None);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{prompt}: {err}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), stdout);
+        assert!(err.contains(stderr), "{prompt}: {err}");
+        assert!(err.contains("SESSION_ID=conv-1"), "{prompt}: {err}");
+    }
+}

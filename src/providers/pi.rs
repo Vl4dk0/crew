@@ -13,7 +13,7 @@ use crate::id::Provider;
 use crate::tier::{self, PiSettings};
 
 use super::proc::{
-    self, KillStyle, Report, StdioKind, looks_like_usage_limit, map_effort, shown, take_prompt,
+    self, KillStyle, Report, looks_like_usage_limit, map_effort, shown, take_prompt,
     usage_limit_line,
 };
 
@@ -103,7 +103,6 @@ pub(super) fn execute(
                 &argv,
                 invocation.cwd.as_deref(),
                 timeout,
-                StdioKind::Piped,
                 KillStyle::TermThenKill,
                 &mut watch,
             )

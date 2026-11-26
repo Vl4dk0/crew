@@ -87,6 +87,18 @@ fn bodies(line: &str) -> Vec<Step> {
         }
         return out;
     }
+    if let Some(event) = value.get("event").and_then(Value::as_str) {
+        match event {
+            "step_update" => push_agy_tool(value.get("step_update"), &mut out),
+            "result" => push_say(
+                value.pointer("/result/response").and_then(Value::as_str),
+                true,
+                &mut out,
+            ),
+            _ => {}
+        }
+        return out;
+    }
     // `text`, `thought`, `stream_event`, and `message_update` are token deltas.
     match value.get("type").and_then(Value::as_str) {
         Some("item.started") => push_tool(value.get("item"), &mut out),
@@ -121,6 +133,27 @@ fn bodies(line: &str) -> Vec<Step> {
         _ => {}
     }
     out
+}
+
+/// agy repeats a step once per state, under one `step_index`.
+fn push_agy_tool(step: Option<&Value>, out: &mut Vec<Step>) {
+    let Some(step) = step else {
+        return;
+    };
+    let arg = match step.get("step_type").and_then(Value::as_str) {
+        Some("tool") => step.pointer("/tool_info/parameters"),
+        Some("subagent") => step.pointer("/subagent_info/subagents/0/role"),
+        _ => return,
+    };
+    out.push(Step {
+        id: step.get("step_index").map(Value::to_string),
+        body: tool_body(
+            step.get("tool_name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool"),
+            &arg.map(short_arg).unwrap_or_default(),
+        ),
+    });
 }
 
 fn push_assistant(message: &Value, out: &mut Vec<Step>) {
@@ -274,8 +307,10 @@ fn short_arg(value: &Value) -> String {
     };
     for key in [
         "command",
+        "CommandLine",
         "cmd",
         "path",
+        "Path",
         "file_path",
         "query",
         "pattern",

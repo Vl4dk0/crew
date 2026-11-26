@@ -1,17 +1,11 @@
 //! Antigravity (`agy`) headless runner.
 //!
-//! `agy -p` drops stdout off a terminal, so the child is attached to a PTY.
-//! The parent never writes the prompt there. The conversation id is not in
-//! that transcript. It is the conversation file agy creates, and crew records
-//! it as soon as the file appears, including when the deadline kills the
-//! child. The partial transcript is kept. A headless tool denial exits 0;
-//! the em-dash sentence is what turns that into 125.
+//! `agy -p --output-format stream-json` prints one event per line: `init` names
+//! the conversation, `step_update` carries tool calls and answer fragments, and
+//! `result` ends the turn. A headless tool denial exits 0; the em-dash sentence
+//! on stderr is what turns that into 125.
 
-use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
-
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::cli::Invocation;
@@ -19,10 +13,42 @@ use crate::error::Error;
 use crate::id::Provider;
 use crate::tier;
 
-use super::proc::{self, KillStyle, Report, StdioKind, map_effort, take_prompt};
-use super::pty::strip_ansi;
+use super::proc::{self, KillStyle, Report, map_effort, take_prompt};
 
 const DENIAL_NEEDLE: &str = "no output produced \u{2014} a tool required the \"";
+
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum Event {
+    Init {
+        conversation_id: String,
+    },
+    StepUpdate {
+        step_update: StepUpdate,
+    },
+    Result {
+        result: Outcome,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct StepUpdate {
+    step_type: String,
+    text_delta: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Outcome {
+    status: String,
+    #[serde(default)]
+    response: String,
+    error: Option<String>,
+    /// Present only when the turn ended early.
+    finished_reason: Option<String>,
+    structured_output: Option<Value>,
+}
 
 pub fn run(invocation: &Invocation) -> Result<i32, Error> {
     let prompt = take_prompt(invocation)?.ok_or_else(|| {
@@ -37,87 +63,40 @@ pub fn run(invocation: &Invocation) -> Result<i32, Error> {
     };
     let (argv, note) = plan(invocation, &prompt, schema.as_deref())?;
     proc::write_effort_note(&note);
-    let home = cli_home();
-    let track_files = invocation
-        .resume
-        .as_deref()
-        .filter(|id| !id.is_empty())
-        .is_none();
-    let before = if track_files {
-        conv_snapshot(&home.join("conversations"))
-    } else {
-        HashMap::new()
-    };
     let timeout = proc::timeout_duration(invocation.timeout_secs)?;
-    let watch_home = home.clone();
-    let watch_before = before.clone();
-    let mut known = invocation.resume.clone().filter(|id| !id.is_empty());
-    let mut last_check = Instant::now() - Duration::from_secs(1);
-    let mut watch = move |_line: &str| -> Option<String> {
-        if known.is_some() {
-            return known.clone();
-        }
-        if last_check.elapsed() < Duration::from_millis(400) {
-            return None;
-        }
-        last_check = Instant::now();
-        let newest = newest_changed(
-            &watch_before,
-            &conv_snapshot(&watch_home.join("conversations")),
-        );
-        known = newest;
-        known.clone()
-    };
     let captured = match proc::launch_or_note(
         "agy",
         proc::capture(
             &argv,
             invocation.cwd.as_deref(),
             timeout,
-            StdioKind::Pty,
             KillStyle::TermThenKill,
-            &mut watch,
+            &mut session_id,
         ),
     ) {
         Ok(captured) => captured,
         Err(code) => return Ok(code),
     };
-    // A child that exits by itself with "timeout waiting for response" still
-    // goes through present_gemini, which keeps that message. Our deadline
-    // does too: the transcript is the work the agent already did.
-    let mut presented = present_gemini(
-        &captured.stdout,
-        if captured.timed_out {
-            124
-        } else {
-            captured.code
-        },
+    let mut report = proc::keep_timeout(
+        present_gemini(&captured.stdout, &captured.stderr, captured.code),
+        captured.timed_out,
+        invocation.timeout_secs,
     );
-    if captured.timed_out {
-        presented.code = 124;
-        let line = format!(
-            "[crew] timed out after {}s\n",
-            proc::format_secs(invocation.timeout_secs)
-        );
-        if !presented.before_stderr.contains("timed out after") {
-            presented.before_stderr.insert_str(0, &line);
-        }
+    // A run that dies before `init` can still be resumed by the id it was given.
+    if captured.session_id.is_none()
+        && let Some(id) = invocation.resume.as_deref().filter(|id| !id.is_empty())
+    {
+        report.after_stderr.push_str(&format!("SESSION_ID={id}\n"));
     }
-    let resume = invocation.resume.as_deref().filter(|id| !id.is_empty());
-    let id = if resume.is_some() {
-        pick_session(resume, None, None)
-    } else {
-        let workdir = real_workdir(invocation.cwd.as_deref());
-        let key = path_string(&workdir);
-        let mapped = last_map_id(&home, &key);
-        let newest = newest_changed(&before, &conv_snapshot(&home.join("conversations")));
-        pick_session(None, mapped.as_deref(), newest.as_deref())
-    };
-    if let Some(id) = id.filter(|id| !id.is_empty()) {
-        presented.after_stderr = format!("SESSION_ID={id}\n");
+    proc::emit_report(&report, captured.session_id.as_deref());
+    Ok(report.code)
+}
+
+fn session_id(line: &str) -> Option<String> {
+    match serde_json::from_str(line) {
+        Ok(Event::Init { conversation_id }) => Some(conversation_id),
+        _ => None,
     }
-    proc::emit_report(&presented, captured.session_id.as_deref());
-    Ok(presented.code)
 }
 
 fn plan(
@@ -139,9 +118,7 @@ fn plan(
         prompt,
         verbatim.as_deref(),
     );
-    // agy accepts --json-schema only with a JSON output format.
     if let Some(schema) = schema {
-        proc::push_pair(&mut argv, "--output-format", "json");
         proc::push_pair(&mut argv, "--json-schema", schema);
     }
     Ok((argv, note))
@@ -171,6 +148,8 @@ pub(super) fn gemini_argv(
         "agy".to_string(),
         "-p".to_string(),
         prompt.to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
         "--print-timeout".to_string(),
         print_timeout(invocation.timeout_secs),
     ];
@@ -280,54 +259,89 @@ fn print_timeout(secs: f64) -> String {
     )
 }
 
-/// `--output-format json` prints one object. Its `response` is what the
-/// failure checks read. The answer is `structured_output` when a schema
-/// produced one, else `response`. Any other text is not agy's JSON.
-fn agy_json_answer(clean: &str) -> Option<(String, String)> {
-    let object = clean.lines().rev().find_map(|line| {
-        let value: Value = serde_json::from_str(line.trim()).ok()?;
-        (value.get("status").and_then(Value::as_str) == Some("SUCCESS")).then_some(value)
-    })?;
-    let response = object.get("response")?.as_str()?.trim().to_string();
-    let answer = match object.get("structured_output").filter(|v| !v.is_null()) {
-        Some(Value::String(text)) => text.clone(),
-        Some(value) => serde_json::to_string_pretty(value).ok()?,
-        None => response.clone(),
+pub(super) fn present_gemini(stdout: &str, stderr: &str, rc: i32) -> Report {
+    let mut outcome = None;
+    let mut partial = String::new();
+    // Text outside the event stream is a diagnostic, like stderr.
+    let mut said = stderr.to_string();
+    for line in stdout.lines() {
+        match serde_json::from_str(line) {
+            Ok(Event::Result { result }) => outcome = Some(result),
+            Ok(Event::StepUpdate { step_update }) => {
+                if step_update.step_type == "agent_response" {
+                    partial.push_str(step_update.text_delta.as_deref().unwrap_or(""));
+                }
+            }
+            Ok(Event::Init { .. } | Event::Other) => {}
+            Err(_) => {
+                said.push_str(line);
+                said.push('\n');
+            }
+        }
+    }
+    if !said.is_empty() && !said.ends_with('\n') {
+        said.push('\n');
+    }
+    let (code, note) = judge_gemini(outcome.as_ref(), &said, rc);
+    if let Some(error) = outcome.as_ref().and_then(|o| o.error.as_deref())
+        && !said.contains(error)
+    {
+        said.push_str(&format!("[crew] agy: {error}\n"));
+    }
+    said.push_str(&note);
+    // A killed run has no `result`, or one with an empty response.
+    let answer = match outcome {
+        Some(Outcome {
+            structured_output: Some(value),
+            ..
+        }) => match value {
+            Value::String(text) => text,
+            value => format!("{value:#}"),
+        },
+        Some(Outcome { response, .. }) if !response.trim().is_empty() => response,
+        _ => partial,
     };
-    Some((response, answer))
-}
-
-pub(super) fn present_gemini(raw: &str, rc: i32) -> Report {
-    let clean = strip_ansi(raw).replace('\r', "");
-    let clean = clean.trim().to_string();
-    let (judged, shown) = agy_json_answer(&clean).unwrap_or_else(|| (clean.clone(), clean));
-    let (code, before) = judge_gemini(&judged, rc);
     Report {
         code,
-        before_stderr: before,
-        stdout: format!("{shown}\n"),
+        before_stderr: said,
+        stdout: format!("{}\n", answer.trim()),
         after_stderr: String::new(),
     }
 }
 
-fn judge_gemini(clean: &str, rc: i32) -> (i32, String) {
-    if let Some(tool) = denial_tool(clean).filter(|_| rc == 0) {
+fn judge_gemini(outcome: Option<&Outcome>, said: &str, rc: i32) -> (i32, String) {
+    if outcome.and_then(|o| o.finished_reason.as_deref()) == Some("print_timeout") {
+        let note = "[crew] agy hit its print timeout (124). Raise -t for genuinely long tasks.\n";
+        return (124, note.to_string());
+    }
+    if let Some(tool) = denial_tool(said).filter(|_| rc == 0) {
         let note = format!(
             "[crew] tool '{tool}' auto-denied by headless permission checks (125). Allow it in ~/.gemini/antigravity-cli/settings.json under permissions.allow — e.g. \"read_file(*)\" or \"command(ls *)\" (args need the ' *' wildcard).\n"
         );
         return (125, note);
     }
-    if rc != 0 && proc::looks_like_usage_limit(clean) {
+    let status = outcome.map(|o| o.status.as_str());
+    if rc == 0 && status == Some("SUCCESS") {
+        return (0, String::new());
+    }
+    // The response is left out: an answer may talk about quotas itself.
+    let error = outcome.and_then(|o| o.error.as_deref()).unwrap_or("");
+    let failure = format!("{error}\n{said}");
+    if proc::looks_like_usage_limit(&failure) {
+        let message = if error.is_empty() { said } else { error };
         return (
             proc::USAGE_LIMIT_EXIT,
-            proc::usage_limit_line("gemini", clean),
+            proc::usage_limit_line("gemini", message),
         );
     }
-    if clean.contains("timeout waiting for response") && rc != 0 {
-        let note = "[crew] agy timed out waiting for a response (124). Raise -t for genuinely long tasks.\n";
-        return (124, note.to_string());
+    if rc != 0 {
+        return (rc, String::new());
     }
-    (rc, String::new())
+    let status = status.unwrap_or("no result event");
+    (
+        125,
+        format!("[crew] agy run is incomplete (125): {status}\n"),
+    )
 }
 
 fn denial_tool(clean: &str) -> Option<&str> {
@@ -347,90 +361,6 @@ fn denial_tool(clean: &str) -> Option<&str> {
         }
     }
     None
-}
-
-pub(super) fn pick_session(
-    resume: Option<&str>,
-    mapped: Option<&str>,
-    newest: Option<&str>,
-) -> Option<String> {
-    resume
-        .filter(|id| !id.is_empty())
-        .or(mapped.filter(|id| !id.is_empty()))
-        .or(newest.filter(|id| !id.is_empty()))
-        .map(str::to_string)
-}
-
-fn cli_home() -> PathBuf {
-    if let Some(path) = std::env::var_os("ANTIGRAVITY_CLI_HOME") {
-        return PathBuf::from(path);
-    }
-    proc::expand_user("~/.gemini/antigravity-cli")
-}
-
-fn last_map_id(home: &Path, workdir: &str) -> Option<String> {
-    let text = fs::read_to_string(home.join("cache").join("last_conversations.json")).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    value.get(workdir).and_then(Value::as_str).and_then(|id| {
-        if id.is_empty() {
-            None
-        } else {
-            Some(id.to_string())
-        }
-    })
-}
-
-fn conv_snapshot(dir: &Path) -> HashMap<String, SystemTime> {
-    let mut found = HashMap::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return found;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !(name.ends_with(".pb") || name.ends_with(".db")) {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let Ok(modified) = meta.modified() else {
-            continue;
-        };
-        found.insert(name.into_owned(), modified);
-    }
-    found
-}
-
-fn newest_changed(
-    before: &HashMap<String, SystemTime>,
-    after: &HashMap<String, SystemTime>,
-) -> Option<String> {
-    let mut changed: Vec<(&str, SystemTime)> = after
-        .iter()
-        .filter(|(name, modified)| before.get(*name) != Some(*modified))
-        .map(|(name, modified)| (name.as_str(), *modified))
-        .collect();
-    changed.sort_by_key(|left| std::cmp::Reverse(left.1));
-    let (name, _) = changed.first()?;
-    let stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name);
-    if stem.is_empty() {
-        None
-    } else {
-        Some(stem.to_string())
-    }
-}
-
-fn real_workdir(cwd: Option<&Path>) -> PathBuf {
-    let path = match cwd {
-        Some(path) => path.to_path_buf(),
-        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-    };
-    fs::canonicalize(&path).unwrap_or(path)
-}
-
-fn path_string(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
 }
 
 #[cfg(test)]
@@ -466,6 +396,8 @@ mod tests {
                 "agy",
                 "-p",
                 "hello",
+                "--output-format",
+                "stream-json",
                 "--print-timeout",
                 print_timeout.as_str(),
                 "--model",
@@ -530,10 +462,8 @@ mod tests {
         assert!(note.unwrap().contains("already sets it"));
 
         let (argv, _) = plan(&invocation, "hello", Some("{\"type\":\"object\"}")).unwrap();
-        assert_eq!(flag(&argv, "--output-format"), Some("json"));
+        assert_eq!(flag(&argv, "--output-format"), Some("stream-json"));
         assert_eq!(flag(&argv, "--json-schema"), Some("{\"type\":\"object\"}"));
-        let (argv, _) = plan(&invocation, "hello", None).unwrap();
-        assert!(!has(&argv, "--output-format"));
 
         let baked = "gemini-3.8-flash-high";
         invocation.model = Some(baked.to_string());
@@ -606,55 +536,54 @@ mod tests {
     }
 
     #[test]
-    fn json_output_yields_the_structured_answer() {
-        let structured = "\u{1b}[?25l{\"status\":\"SUCCESS\",\"response\":\"{\\\"n\\\":7}\",\"structured_output\":{\"n\":7}}\r\n";
-        let report = present_gemini(structured, 0);
-        assert_eq!(report.code, 0);
-        assert_eq!(report.stdout, "{\n  \"n\": 7\n}\n");
+    fn result_event_decides_the_answer_and_the_exit_code() {
+        let step = |delta: &str| {
+            format!(
+                r#"{{"event":"step_update","step_update":{{"step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"{delta}"}}}}"#
+            )
+        };
+        let stream = |result: &str| {
+            format!(
+                "{}\n{}\n{{\"event\":\"result\",\"result\":{result}}}\n",
+                step("par"),
+                step("tial")
+            )
+        };
+        let run = |result: &str, stderr: &str, rc| present_gemini(&stream(result), stderr, rc);
 
-        let plain = r#"{"status":"SUCCESS","response":"hi","structured_output":null}"#;
-        assert_eq!(present_gemini(plain, 0).stdout, "hi\n");
+        let ok = run(r#"{"status":"SUCCESS","response":"pong\n"}"#, "", 0);
+        assert_eq!((ok.code, ok.stdout.as_str()), (0, "pong\n"));
+        let schema = r#"{"status":"SUCCESS","response":"{\"n\":7}","structured_output":{"n":7}}"#;
+        assert_eq!(run(schema, "", 0).stdout, "{\n  \"n\": 7\n}\n");
 
-        let denied = r#"{"status":"SUCCESS","response":"no output produced \u2014 a tool required the \"read_file\" permission"}"#;
-        assert_eq!(present_gemini(denied, 0).code, 125);
-    }
+        let interrupted = r#"{"status":"ERROR","response":"","error":"interrupted","finished_reason":"interrupted"}"#;
+        let report = run(interrupted, "", 143);
+        assert_eq!((report.code, report.stdout.as_str()), (143, "partial\n"));
+        let killed = present_gemini(&step("half"), "", 0);
+        assert_eq!((killed.code, killed.stdout.as_str()), (125, "half\n"));
+        let waiting = run(r#"{"status":"WAITING","response":"?"}"#, "", 0);
+        assert_eq!(waiting.code, 125);
 
-    #[test]
-    fn denial_and_timeout_waiting() {
-        let denied =
-            "\u{1b}[31mno output produced \u{2014} a tool required the \"read_file\"\u{1b}[0m";
-        let report = present_gemini(denied, 0);
+        let slow = r#"{"status":"ERROR","response":"started","error":"print timeout after 8s","finished_reason":"print_timeout"}"#;
+        assert_eq!(run(slow, "", 3).code, 124);
+
+        let quota = r#"{"status":"ERROR","response":"","error":"You have exhausted your quota on this model.","finished_reason":"error"}"#;
+        let report = run(quota, "", 3);
+        assert_eq!(report.code, 75);
+        assert!(report.before_stderr.contains("[crew] gemini usage limit:"));
+        let broken = r#"{"status":"ERROR","response":"quota docs","error":"model unreachable","finished_reason":"error"}"#;
+        let report = run(broken, "AGY_ERROR: {\"status\":\"UNAVAILABLE\"}\n", 3);
+        assert_eq!(report.code, 3);
+        assert!(report.before_stderr.contains("AGY_ERROR"));
+        assert!(report.before_stderr.contains("model unreachable"));
+
+        let denied = "jetski: no output produced \u{2014} a tool required the \"command\" permission that headless mode cannot prompt for, so it was auto-denied.\n";
+        let report = run(r#"{"status":"SUCCESS","response":""}"#, denied, 0);
         assert_eq!(report.code, 125);
-        assert!(report.stdout.contains("read_file"));
-        assert!(report.stdout.contains('\u{2014}'));
-        assert!(!report.stdout.contains('\u{1b}'));
-        assert!(report.before_stderr.contains("125"));
+        assert!(report.before_stderr.contains("tool 'command' auto-denied"));
 
-        let hyphenated = "no output produced \u{2014} a tool required the \"read-file\"";
-        assert_eq!(present_gemini(hyphenated, 0).code, 0);
-        let ascii_dash = "no output produced - a tool required the \"read_file\"";
-        assert_eq!(present_gemini(ascii_dash, 0).code, 0);
-        assert_eq!(present_gemini(denied, 1).code, 1);
-
-        let waiting = "timeout waiting for response";
-        assert_eq!(present_gemini(waiting, 1).code, 124);
-        assert_eq!(present_gemini(waiting, 0).code, 0);
-        assert_eq!(present_gemini("", 0).stdout, "\n");
-    }
-
-    #[test]
-    fn resume_id_is_not_replaced() {
-        assert_eq!(
-            pick_session(Some("abc"), Some("other"), Some("new")).as_deref(),
-            Some("abc")
-        );
-        assert_eq!(
-            pick_session(Some(""), Some("other"), None).as_deref(),
-            Some("other")
-        );
-        assert_eq!(
-            pick_session(None, None, Some("new")).as_deref(),
-            Some("new")
-        );
+        let plain = present_gemini("authentication required\n", "", 1);
+        assert_eq!(plain.code, 1);
+        assert!(plain.before_stderr.contains("authentication required"));
     }
 }
