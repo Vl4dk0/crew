@@ -29,6 +29,7 @@ crew job run follow grok --after demo "Summarize what demo counted"
 crew job queue demo "Then reply with the single word done"
 crew job steer demo "Stop and reply with the single word done"
 crew job peek demo
+crew job wait demo 30   # wakes after 30 minutes, or when the job stalls
 crew job result demo
 
 # Check system telemetry (CPU, RAM, GPU, running crew agents)
