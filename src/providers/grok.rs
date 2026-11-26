@@ -12,8 +12,8 @@ use crate::id::Provider;
 use crate::tier;
 
 use super::proc::{
-    self, KillStyle, Report, StdioKind, USAGE_LIMIT_EXIT, code_or_one, looks_like_usage_limit,
-    map_effort, py_display, py_truthy, shown, take_prompt, usage_limit_line,
+    self, KillStyle, Report, USAGE_LIMIT_EXIT, code_or_one, looks_like_usage_limit, map_effort,
+    py_display, py_truthy, shown, take_prompt, usage_limit_line,
 };
 
 pub fn run(invocation: &Invocation) -> Result<i32, Error> {
@@ -33,14 +33,7 @@ pub fn run(invocation: &Invocation) -> Result<i32, Error> {
     let mut watch = |line: &str| proc::session_from_line(line);
     let captured = match proc::launch_or_note(
         "grok",
-        proc::capture(
-            &argv,
-            None,
-            timeout,
-            StdioKind::Piped,
-            KillStyle::TermThenKill,
-            &mut watch,
-        ),
+        proc::capture(&argv, None, timeout, KillStyle::TermThenKill, &mut watch),
     ) {
         Ok(captured) => captured,
         Err(code) => return Ok(code),

@@ -1,19 +1,18 @@
 //! Spawn a provider child and turn its status into a crew exit code.
 //!
-//! The child inherits the environment. Stdin is `/dev/null` except the gemini
-//! PTY, and the prompt is never written there. The child is its own session, so
+//! The child inherits the environment. Stdin is `/dev/null` unless a job steers
+//! the child over it. The child is its own session, so
 //! a deadline or a SIGTERM delivered to this process does not reach it. Both
 //! paths signal that session: SIGTERM, five seconds, SIGKILL, except codex,
 //! which SIGKILLs at once.
 
 use std::borrow::Cow;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,18 +23,10 @@ use crate::cli::Invocation;
 use crate::error::Error;
 use crate::id::Provider;
 
-use super::pty;
-
 pub(super) const LAUNCH_EXIT: i32 = 127;
 
 static CAPTURE_LOCK: Mutex<()> = Mutex::new(());
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
-
-#[derive(Clone, Copy)]
-pub(super) enum StdioKind {
-    Piped,
-    Pty,
-}
 
 #[derive(Clone, Copy)]
 pub(super) enum KillStyle {
@@ -283,6 +274,8 @@ pub(super) fn looks_like_usage_limit(text: &str) -> bool {
         "out of usage credits",
         "out of credits",
         "credit balance",
+        "credits balance",
+        "prepaid balance",
         "rate limit",
         "rate-limit",
         "quota",
@@ -418,11 +411,10 @@ pub(super) fn capture(
     argv: &[String],
     cwd: Option<&Path>,
     timeout: Duration,
-    kind: StdioKind,
     kill: KillStyle,
     watch: &mut dyn FnMut(&str) -> Option<String>,
 ) -> io::Result<Captured> {
-    drive(argv, cwd, timeout, kind, kill, watch, None)
+    drive(argv, cwd, timeout, kill, watch, None)
 }
 
 /// Job steer writes the provider's own protocol on stdin and must stop when
@@ -465,15 +457,7 @@ pub(super) fn capture_driven(
     watch: &mut dyn FnMut(&str) -> Option<String>,
     mut on_tick: impl FnMut(&mut Tick<'_>) -> TickDone,
 ) -> io::Result<Captured> {
-    drive(
-        argv,
-        cwd,
-        timeout,
-        StdioKind::Piped,
-        kill,
-        watch,
-        Some(&mut on_tick),
-    )
+    drive(argv, cwd, timeout, kill, watch, Some(&mut on_tick))
 }
 
 /// Note a new session id on stderr the moment `watch` can see it.
@@ -485,7 +469,6 @@ fn publish_session(
     for line in text.lines() {
         note_session_line(line, announced, watch);
     }
-    note_session_line("", announced, watch);
 }
 
 fn note_session_line(
@@ -514,7 +497,6 @@ fn drive(
     argv: &[String],
     cwd: Option<&Path>,
     timeout: Duration,
-    kind: StdioKind,
     kill: KillStyle,
     watch: &mut dyn FnMut(&str) -> Option<String>,
     mut on_tick: Option<&mut dyn FnMut(&mut Tick<'_>) -> TickDone>,
@@ -523,7 +505,7 @@ fn drive(
     INTERRUPTED.store(0, Ordering::SeqCst);
 
     // A tick writes the provider protocol, so stdin is a pipe only then.
-    let (mut child, readers, mut stdin) = spawn(argv, cwd, kind, on_tick.is_some())?;
+    let (mut child, readers, mut stdin) = spawn(argv, cwd, on_tick.is_some())?;
     let pid = child.id();
     let _guard = match InterruptGuard::install() {
         Ok(guard) => guard,
@@ -819,9 +801,6 @@ fn drain_new_lines(
             lines.push(line.to_string());
         }
     }
-    // Providers that learn the id from outside the stream (agy's conversation
-    // file) get a look even when the child is quiet.
-    note_session_line("", announced, watch);
     if !lines.is_empty() {
         crate::job::steps::record(&lines);
     }
@@ -834,14 +813,7 @@ fn drain_new_lines(
 /// deadline kills the process group. A self-update that is still prompting
 /// or downloading must not hold `crew update` open.
 pub(crate) fn run_bounded(argv: &[String], timeout: Duration) -> io::Result<Captured> {
-    capture(
-        argv,
-        None,
-        timeout,
-        StdioKind::Piped,
-        KillStyle::TermThenKill,
-        &mut |_| None,
-    )
+    capture(argv, None, timeout, KillStyle::TermThenKill, &mut |_| None)
 }
 
 /// Check if an executable binary is present on PATH.
@@ -879,18 +851,8 @@ pub(super) fn launch_or_note(bin: &str, result: io::Result<Captured>) -> Result<
 struct Readers {
     stdout: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
-    handles: ReaderHandles,
-}
-
-enum ReaderHandles {
-    Pipes {
-        out: thread::JoinHandle<()>,
-        err: thread::JoinHandle<()>,
-    },
-    Pty {
-        out: thread::JoinHandle<()>,
-        stop: Arc<AtomicBool>,
-    },
+    out: thread::JoinHandle<()>,
+    err: thread::JoinHandle<()>,
 }
 
 fn give_up(child: &mut Child, which: &str) -> io::Error {
@@ -902,7 +864,6 @@ fn give_up(child: &mut Child, which: &str) -> io::Error {
 fn spawn(
     argv: &[String],
     cwd: Option<&Path>,
-    kind: StdioKind,
     pipe_stdin: bool,
 ) -> io::Result<(Child, Readers, Option<std::process::ChildStdin>)> {
     if argv.is_empty() {
@@ -917,88 +878,48 @@ fn spawn(
     // any tool it spawns must not inherit it.
     cmd.env_remove("CREW_JOB");
     detach_session(&mut cmd);
-    match kind {
-        StdioKind::Piped => {
-            cmd.stdin(if pipe_stdin {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-            let mut child = cmd.spawn()?;
-            let stdin = child.stdin.take();
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| give_up(&mut child, "stdout"))?;
-            let stderr = child
-                .stderr
-                .take()
-                .ok_or_else(|| give_up(&mut child, "stderr"))?;
-            let stdout_buf = Arc::new(Mutex::new(Vec::new()));
-            let stderr_buf = Arc::new(Mutex::new(Vec::new()));
-            let out = thread::spawn({
-                let stdout_buf = Arc::clone(&stdout_buf);
-                move || read_pipe_into(stdout, &stdout_buf)
-            });
-            let err = thread::spawn({
-                let stderr_buf = Arc::clone(&stderr_buf);
-                move || read_pipe_into(stderr, &stderr_buf)
-            });
-            Ok((
-                child,
-                Readers {
-                    stdout: stdout_buf,
-                    stderr: stderr_buf,
-                    handles: ReaderHandles::Pipes { out, err },
-                },
-                stdin,
-            ))
-        }
-        StdioKind::Pty => {
-            let pty::PtyPair { master, slave } = pty::open_pty()?;
-            set_cloexec(&master)?;
-            set_cloexec(&slave)?;
-            let stdin = dup_fd(&slave)?;
-            let stdout = dup_fd(&slave)?;
-            let stderr = dup_fd(&slave)?;
-            drop(slave);
-            cmd.stdin(Stdio::from(stdin))
-                .stdout(Stdio::from(stdout))
-                .stderr(Stdio::from(stderr));
-            let child = cmd.spawn()?;
-            let stdout_buf = Arc::new(Mutex::new(Vec::new()));
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_reader = Arc::clone(&stop);
-            let out = thread::spawn({
-                let stdout_buf = Arc::clone(&stdout_buf);
-                move || read_pty_into(master, stop_reader, &stdout_buf)
-            });
-            Ok((
-                child,
-                Readers {
-                    stdout: stdout_buf,
-                    stderr: Arc::new(Mutex::new(Vec::new())),
-                    handles: ReaderHandles::Pty { out, stop },
-                },
-                None,
-            ))
-        }
-    }
+    cmd.stdin(if pipe_stdin {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdin = child.stdin.take();
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| give_up(&mut child, "stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| give_up(&mut child, "stderr"))?;
+    let stdout_buf = Arc::new(Mutex::new(Vec::new()));
+    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+    let out = thread::spawn({
+        let stdout_buf = Arc::clone(&stdout_buf);
+        move || read_pipe_into(stdout, &stdout_buf)
+    });
+    let err = thread::spawn({
+        let stderr_buf = Arc::clone(&stderr_buf);
+        move || read_pipe_into(stderr, &stderr_buf)
+    });
+    Ok((
+        child,
+        Readers {
+            stdout: stdout_buf,
+            stderr: stderr_buf,
+            out,
+            err,
+        },
+        stdin,
+    ))
 }
 
 fn finish_readers(readers: Readers) -> (Vec<u8>, Vec<u8>) {
-    match readers.handles {
-        ReaderHandles::Pipes { out, err } => {
-            let _ = out.join();
-            let _ = err.join();
-        }
-        ReaderHandles::Pty { out, stop } => {
-            stop.store(true, Ordering::SeqCst);
-            let _ = out.join();
-        }
-    }
+    let _ = readers.out.join();
+    let _ = readers.err.join();
     let stdout = readers
         .stdout
         .lock()
@@ -1022,33 +943,6 @@ fn read_pipe_into(mut pipe: impl Read, dest: &Mutex<Vec<u8>>) {
                 .unwrap_or_else(|err| err.into_inner())
                 .extend_from_slice(&tmp[..n]),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-}
-
-fn read_pty_into(master: OwnedFd, stop: Arc<AtomicBool>, dest: &Mutex<Vec<u8>>) {
-    if set_nonblock(&master).is_err() {
-        read_pipe_into(File::from(master), dest);
-        return;
-    }
-    let mut file = File::from(master);
-    let mut tmp = [0u8; 65536];
-    loop {
-        match file.read(&mut tmp) {
-            Ok(0) => break,
-            Ok(n) => dest
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .extend_from_slice(&tmp[..n]),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(err) if err.raw_os_error() == Some(libc::EIO) => break,
             Err(_) => break,
         }
     }
@@ -1124,41 +1018,6 @@ fn kill_group(pid: u32, signal: i32) {
     unsafe {
         let _ = libc::killpg(pid, signal);
     }
-}
-
-fn set_cloexec(fd: &OwnedFd) -> io::Result<()> {
-    // SAFETY: the fd is open and owned.
-    let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-fn set_nonblock(fd: &OwnedFd) -> io::Result<()> {
-    // SAFETY: F_GETFL/F_SETFL on an owned fd. O_NONBLOCK is the only change.
-    unsafe {
-        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
-        if flags < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let rc = libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
-        if rc < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-}
-
-fn dup_fd(src: &OwnedFd) -> io::Result<OwnedFd> {
-    // SAFETY: F_DUPFD_CLOEXEC returns a new fd or -1. The new fd is owned here.
-    let fd = unsafe { libc::fcntl(src.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 extern "C" fn on_signal(signal: libc::c_int) {
@@ -1290,32 +1149,11 @@ mod tests {
     }
 
     #[test]
-    fn pty_echo_is_captured() {
-        let captured = capture(
-            &["/bin/echo".to_string(), "hello-pty".to_string()],
-            None,
-            Duration::from_secs(5),
-            StdioKind::Pty,
-            KillStyle::TermThenKill,
-            &mut |_| None,
-        )
-        .expect("pty echo");
-        assert!(!captured.timed_out);
-        assert_eq!(captured.code, 0);
-        assert!(
-            captured.stdout.contains("hello-pty"),
-            "stdout was {:?}",
-            captured.stdout
-        );
-    }
-
-    #[test]
     fn timeout_kills_the_group() {
         let captured = capture(
             &["/bin/sleep".to_string(), "30".to_string()],
             None,
             Duration::from_millis(300),
-            StdioKind::Piped,
             KillStyle::TermThenKill,
             &mut |_| None,
         )
@@ -1360,7 +1198,6 @@ mod tests {
             ],
             None,
             Duration::from_secs(5),
-            StdioKind::Piped,
             KillStyle::TermThenKill,
             &mut |_| None,
         )
