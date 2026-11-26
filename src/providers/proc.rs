@@ -461,16 +461,6 @@ pub(super) fn capture_driven(
 }
 
 /// Note a new session id on stderr the moment `watch` can see it.
-fn publish_session(
-    text: &str,
-    announced: &mut Option<String>,
-    watch: &mut dyn FnMut(&str) -> Option<String>,
-) {
-    for line in text.lines() {
-        note_session_line(line, announced, watch);
-    }
-}
-
 fn note_session_line(
     line: &str,
     announced: &mut Option<String>,
@@ -543,7 +533,6 @@ fn drive(
             }
         }
         if let Some(status) = child.try_wait()? {
-            let _ = drain_new_lines(&readers.stdout, &mut scanned, &mut announced, watch);
             break Some(status);
         }
         // SIGTERM is only recorded here. stop_group snapshots the descendant
@@ -585,8 +574,10 @@ fn drive(
         }
     };
     let (stdout, stderr) = finish_readers(readers);
+    // A child can exit before its output is read, and its last line may have no
+    // newline. Only the joined buffer is sure to hold all of it.
+    note_lines(&stdout[scanned..], &mut announced, watch);
     let stdout_text = String::from_utf8_lossy(&stdout).into_owned();
-    publish_session(&stdout_text, &mut announced, watch);
     let mut code = public_code(python_status(status));
     let user_stop = INTERRUPTED.swap(0, Ordering::SeqCst);
     if user_stop != 0 {
@@ -792,14 +783,25 @@ fn drain_new_lines(
             buf[*scanned..].to_vec()
         }
     };
-    let mut lines = Vec::new();
-    if let Some(end) = fresh.iter().rposition(|byte| *byte == b'\n') {
-        let complete = String::from_utf8_lossy(&fresh[..=end]);
-        *scanned += end + 1;
-        for line in complete.lines() {
-            note_session_line(line, announced, watch);
-            lines.push(line.to_string());
-        }
+    let Some(end) = fresh.iter().rposition(|byte| *byte == b'\n') else {
+        return Vec::new();
+    };
+    *scanned += end + 1;
+    note_lines(&fresh[..=end], announced, watch)
+}
+
+/// Each stdout line passes through here once, for its session id and job step.
+fn note_lines(
+    bytes: &[u8],
+    announced: &mut Option<String>,
+    watch: &mut dyn FnMut(&str) -> Option<String>,
+) -> Vec<String> {
+    let lines: Vec<String> = String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    for line in &lines {
+        note_session_line(line, announced, watch);
     }
     if !lines.is_empty() {
         crate::job::steps::record(&lines);
