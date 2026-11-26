@@ -440,7 +440,7 @@ enum JobCommand {
         about = "Print the live steps of a job",
         long_about = "Print the last 15 lines written while the job runs. \
             A line appears when a tool starts and when the answer is ready. \
-            A finished job also prints its status. Gemini writes none.",
+            A finished job also prints its status.",
         after_long_help = "Examples:\n  crew job peek demo"
     )]
     Peek {

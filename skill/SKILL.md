@@ -33,7 +33,7 @@ crew job run <next> <provider> --after <name> "<prompt>"  # waits for <name> ok;
 crew job wait <name>...
 crew job result <name>       # stdout of the last turn
 crew job log <name>          # stderr tail, then stdout
-crew job peek <name>         # last 15 live steps; Gemini writes none
+crew job peek <name>         # last 15 live steps
 crew job queue <name> "<message>"   # after the current turn, same job
 crew job steer <name> "<message>"   # now, same job
 crew job resume <name> "<follow-up>"  # starts <name>.2 in the same session
