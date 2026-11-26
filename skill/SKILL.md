@@ -42,7 +42,7 @@ crew job ls | show <name> | stop <name>
 
 ## Wait without losing a job
 
-Give `wait` a limit in minutes that fits the task: `crew job wait demo 30`. A trailing number is always the limit, never a job name. Exit 90 means the limit passed. Exit 91 means a running job wrote no step for 15 minutes; one long command can do that. Both print each unfinished job's run time and last 5 steps, and stop nothing. Read them, then wait again, steer, or stop. A job that stays stalled wakes the next `wait` at once. A job's own exit 90 or 91 is returned by `wait` as 1; `result` keeps it.
+Give `wait` a limit in minutes that fits the task: `crew job wait demo 30`. A trailing number is always the limit, never a job name. Exit 90 means the limit passed. Exit 91 means a running job just reached 15, 30, 45... minutes with no new step; one long command can do that. Both print each unfinished job's run time and last 5 steps, and stop nothing. Read them, then wait again, steer, or stop. A `wait` on a silent job blocks until the next 15-minute mark. A job's own exit 90 or 91 is returned by `wait` as 1; `result` keeps it.
 
 ## Steer, do not stop
 

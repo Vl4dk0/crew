@@ -717,14 +717,16 @@ fn wait_wakes_on_time_limit_and_stall_and_leaves_jobs_running() {
         let file = fs::File::options().write(true).open(&steps).unwrap();
         file.set_modified(at).unwrap();
     };
-    step_at(SystemTime::now() - Duration::from_secs(16 * 60));
-    // The stall outlives one wake: a second call reports it again.
-    for _ in 0..2 {
-        let (code, text) = wait(&["b", "a", "10"]);
-        assert_eq!(code, 91, "{text}");
-        assert!(text.contains("a: stalled, no new step for 16m"), "{text}");
-        assert!(text.contains("b: waiting"), "{text}");
-    }
+    // One second short of the 15-minute mark.
+    step_at(SystemTime::now() - Duration::from_secs(15 * 60 - 1));
+    let (code, text) = wait(&["b", "a", "10"]);
+    assert_eq!(code, 91, "{text}");
+    assert!(text.contains("a: stalled, no new step for 15m"), "{text}");
+    assert!(text.contains("b: waiting"), "{text}");
+    // Past a mark, the next wake is the next mark, not this one again.
+    let (code, text) = wait(&["a", "0"]);
+    assert_eq!(code, 90, "{text}");
+    assert!(text.contains("a: stalled, no new step for 15m"), "{text}");
 
     step_at(SystemTime::now());
     fs::write(env.root.join("release"), "").unwrap();

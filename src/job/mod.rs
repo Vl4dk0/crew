@@ -617,7 +617,7 @@ pub fn peek(name: &str) -> Result<i32, Error> {
     Ok(0)
 }
 
-/// A running job with no new step for this long wakes `wait`.
+/// `wait` wakes at each full multiple of this that a running job stays silent.
 const STALL_AFTER: Duration = Duration::from_secs(15 * 60);
 /// Exit codes of `wait` itself. A job's own 90 or 91 is returned as 1.
 const EXIT_TIME_PASSED: i32 = 90;
@@ -629,26 +629,34 @@ struct Unfinished {
     status: Status,
     /// Time since the last step, or since the start when there is none.
     quiet: Duration,
+    /// `quiet` as it was when this `wait` began.
+    quiet_at_begin: Duration,
 }
 
 impl Unfinished {
-    fn new(record: RunRecord, status: Status) -> Self {
+    fn new(record: RunRecord, status: Status, began: SystemTime) -> Self {
         let last_step = fs::symlink_metadata(run_dir(&record.name).join("steps"))
             .and_then(|meta| meta.modified())
             .ok();
-        let quiet = last_step.map_or_else(
-            || since(record.started_at.as_ref().unwrap_or(&record.created_at)),
-            |at| at.elapsed().unwrap_or_default(),
-        );
+        let silent_since = last_step
+            .or_else(|| parse_iso_time(record.started_at.as_ref().unwrap_or(&record.created_at)))
+            .unwrap_or(began);
         Self {
             record,
             status,
-            quiet,
+            quiet: silent_since.elapsed().unwrap_or_default(),
+            quiet_at_begin: began.duration_since(silent_since).unwrap_or_default(),
         }
     }
 
     fn stalled(&self) -> bool {
         self.status == Status::Running && self.quiet >= STALL_AFTER
+    }
+
+    /// The silence reached its next mark during this `wait`.
+    fn wakes(&self) -> bool {
+        let marks = |quiet: Duration| quiet.as_secs() / STALL_AFTER.as_secs();
+        self.status == Status::Running && marks(self.quiet) > marks(self.quiet_at_begin)
     }
 
     fn print(&self) -> Result<(), Error> {
@@ -670,7 +678,8 @@ impl Unfinished {
         let steps = tail_lines(&run_dir(name).join("steps"), 5)?;
         let quiet = format_span(self.quiet);
         if self.stalled() {
-            crate::outln!("{name}: stalled, no new step for {quiet} (running {ran})");
+            let minutes = self.quiet.as_secs() / 60;
+            crate::outln!("{name}: stalled, no new step for {minutes}m (running {ran})");
         } else if steps.is_empty() {
             crate::outln!("{name}: running {ran}, no step yet");
         } else {
@@ -707,6 +716,7 @@ pub fn wait(
     }
 
     let start = Instant::now();
+    let began = SystemTime::now();
     let limit = minutes.map(|m| Duration::from_secs(m.saturating_mul(60)));
     let timeout = timeout_secs.map(Duration::from_secs);
 
@@ -721,7 +731,7 @@ pub fn wait(
             if let Ok(mut rec) = load_record(name) {
                 let status = status_of_job(name, &mut rec);
                 if matches!(status, Status::Running | Status::Waiting) {
-                    unfinished.push(Unfinished::new(rec, status));
+                    unfinished.push(Unfinished::new(rec, status, began));
                 } else {
                     let mut code = match status {
                         Status::Stopped => 130,
@@ -758,7 +768,7 @@ pub fn wait(
             return Ok(0);
         }
 
-        let wake = if unfinished.iter().any(Unfinished::stalled) {
+        let wake = if unfinished.iter().any(Unfinished::wakes) {
             Some((EXIT_STALLED, "a job stalled"))
         } else if limit.is_some_and(|limit| start.elapsed() >= limit) {
             Some((EXIT_TIME_PASSED, "time limit passed"))

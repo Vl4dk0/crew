@@ -458,7 +458,7 @@ enum JobCommand {
             \n\
             A trailing whole number is a time limit in MINUTES for the whole wait, even \
             when a job has that name. Exit 90 when it passes. Exit 91 when a running \
-            job has written no step for 15 minutes. Both print each unfinished job's \
+            job reaches 15, 30, 45... minutes with no new step. Both print each unfinished job's \
             run time and last 5 steps, and leave the jobs running. A job's own exit \
             90 or 91 is returned as 1.",
         after_long_help = "Examples:\n  \
