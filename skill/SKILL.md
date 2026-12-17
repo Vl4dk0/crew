@@ -37,8 +37,13 @@ crew job peek <name>         # last 15 live steps
 crew job queue <name> "<message>"   # after the current turn, same job
 crew job steer <name> "<message>"   # now, same job
 crew job resume <name> "<follow-up>"  # starts <name>.2 in the same session
-crew job ls | show <name> | stop <name>
+crew job ls [status...] [minutes|+minutes]  # default: live jobs and the last 24h
+crew job show <name> | stop <name>
 ```
+
+## List what matters
+
+`crew job ls` shows running and waiting jobs, and jobs that ended in the last 24 hours. Status words pick jobs (`ls failed timeout`). A number is how long a job has been in its status: `30` is under 30 minutes, `+30` is over. `ls stopped 30` lists jobs stopped in the last half hour. `ls running +30` lists jobs running over half an hour. Jobs that ended over 30 days ago are deleted when a job starts.
 
 ## Wait without losing a job
 
