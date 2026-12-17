@@ -388,11 +388,30 @@ enum JobCommand {
     Run(JobRunArgs),
     #[command(
         about = "List jobs, oldest first",
+        override_usage = "crew job ls [OPTIONS] [STATUS]... [MINUTES | +MINUTES]",
         long_about = "Print name, derived status, wrapper (provider), model, and age. \
-            Status is waiting, running, lost, stopped, skipped, ok, timeout, unclean, or failed.",
-        after_long_help = "Examples:\n  crew job ls\n  crew job ls --json"
+            Status is waiting, running, lost, stopped, skipped, ok, timeout, unclean, or failed.\n\
+            \n\
+            With no arguments, list running and waiting jobs, and jobs that ended in the last 24 hours. \
+            Give one or more STATUS words to list jobs in any of them, with no time limit. \
+            A number is the time a job has been in its status: MINUTES means less than that, \
+            +MINUTES means more. A running job counts from its start, a waiting job from its creation, \
+            an ended job from its end. A lost job has no end, so it counts from its last sign of life \
+            (the later of its last step and its last record write).\n\
+            \n\
+            Jobs that ended more than 30 days ago are deleted when a job starts.",
+        after_long_help = "Examples:\n  \
+            crew job ls\n  \
+            crew job ls stopped\n  \
+            crew job ls stopped 30\n  \
+            crew job ls running +30\n  \
+            crew job ls failed timeout 60\n  \
+            crew job ls 30 --json"
     )]
     Ls {
+        /// Status words, then an optional MINUTES or +MINUTES.
+        #[arg(value_name = "FILTER")]
+        filter: Vec<String>,
         /// Print one JSON array instead of the table.
         #[arg(long)]
         json: bool,
@@ -643,7 +662,7 @@ fn dispatch_job(args: JobArgs) -> Result<i32, Error> {
                 trailing,
             })
         }
-        JobCommand::Ls { json } => job::ls(json),
+        JobCommand::Ls { filter, json } => job::ls(&filter, json),
         JobCommand::Show { name, json } => job::show(&name, json),
         JobCommand::Result { name } => job::result(&name),
         JobCommand::Log { name, lines } => job::log(&name, lines),

@@ -14,6 +14,23 @@ pub enum Status {
 }
 
 impl Status {
+    pub const ALL: [Status; 9] = [
+        Self::Waiting,
+        Self::Running,
+        Self::Lost,
+        Self::Stopped,
+        Self::Skipped,
+        Self::Ok,
+        Self::Timeout,
+        Self::Unclean,
+        Self::Failed,
+    ];
+
+    /// The status whose `as_str` is `word`.
+    pub fn from_word(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|status| status.as_str() == word)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Waiting => "waiting",

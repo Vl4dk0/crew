@@ -1,5 +1,6 @@
 #![allow(clippy::collapsible_if)]
 
+pub mod filter;
 pub mod inbox;
 pub mod models;
 pub mod process;
@@ -211,6 +212,7 @@ fn run_internal(
     if dir.exists() {
         return Err(Error::new(2, format!("run {} already exists", job.name)));
     }
+    filter::prune_old();
 
     if let Some(ref after_name) = job.after {
         if after_name == &job.name {
@@ -383,7 +385,8 @@ pub(crate) fn status_of_job(name: &str, rec: &mut RunRecord) -> Status {
     status_of(rec, alive)
 }
 
-pub fn ls(json: bool) -> Result<i32, Error> {
+pub fn ls(words: &[String], json: bool) -> Result<i32, Error> {
+    let filter = filter::LsFilter::parse(words)?;
     let r_dir = runs_dir();
     if !r_dir.is_dir() {
         if json {
@@ -401,7 +404,9 @@ pub fn ls(json: bool) -> Result<i32, Error> {
                 let name = entry.file_name().to_string_lossy().to_string();
                 if let Ok(mut rec) = load_record(&name) {
                     let status = status_of_job(&name, &mut rec);
-                    records.push((rec, status));
+                    if filter.matches(status, filter::status_age(&rec, status)) {
+                        records.push((rec, status));
+                    }
                 }
             }
         }
@@ -411,7 +416,7 @@ pub fn ls(json: bool) -> Result<i32, Error> {
         if json {
             crate::outln!("[]");
         } else {
-            crate::outln!("No runs yet.");
+            crate::outln!("No matching runs.");
         }
         return Ok(0);
     }

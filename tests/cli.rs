@@ -799,3 +799,99 @@ fn gemini_job_records_steps_and_keeps_failure_exit_codes() {
         assert!(err.contains("SESSION_ID=conv-1"), "{prompt}: {err}");
     }
 }
+
+/// Seconds-since-epoch as the RFC 3339 form crew writes.
+fn iso(secs: u64) -> String {
+    let (days, rem) = (secs / 86400, secs % 86400);
+    let z = days as i64 + 719468;
+    let era = z / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000000Z",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60
+    )
+}
+
+#[test]
+fn ls_filters_by_status_and_age_and_job_run_deletes_old_ended_jobs() {
+    let env = TestEnv::new("ls-filter");
+    env.write_script("grok", &grok_ok_script("0", "pong"));
+    let now = std::time::SystemTime::now();
+    // Stands in for the supervisor of the running job.
+    let mut supervisor = Command::new("sleep").arg("60").spawn().unwrap();
+    let epoch =
+        |ago_min: u64| now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - ago_min * 60;
+    // (name, minutes since it entered its status, finished, live supervisor)
+    let jobs = [
+        ("done-10m", 10, true, false),
+        ("done-2d", 2 * 24 * 60, true, false),
+        ("done-40d", 40 * 24 * 60, true, false),
+        ("lost-40d", 40 * 24 * 60, false, false),
+        ("busy-40d", 40 * 24 * 60, false, true),
+    ];
+    for (name, ago, finished, live) in jobs {
+        let at = iso(epoch(ago));
+        let mut rec = serde_json::json!({
+            "name": name, "provider": "grok", "args": [], "cwd": "/",
+            "created_at": at, "started_at": at,
+        });
+        if finished {
+            rec["finished_at"] = at.clone().into();
+            rec["exit_code"] = 0.into();
+        }
+        if live {
+            rec["supervisor_pid"] = supervisor.id().into();
+        }
+        let dir = env.run_dir(name);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("run.json");
+        fs::write(&path, rec.to_string()).unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(now - Duration::from_secs(ago * 60))
+            .unwrap();
+    }
+    let names = |args: &[&str]| -> Vec<String> {
+        let out = env.run_with_stdin(args, None);
+        let mut found: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_whitespace().next().map(str::to_string))
+            .collect();
+        found.sort();
+        found
+    };
+    assert_eq!(names(&["job", "ls"]), ["busy-40d", "done-10m"]);
+    assert_eq!(names(&["job", "ls", "ok", "30"]), ["done-10m"]);
+    assert_eq!(names(&["job", "ls", "ok", "+30"]), ["done-2d", "done-40d"]);
+    assert_eq!(names(&["job", "ls", "lost", "+60"]), ["lost-40d"]);
+    assert_eq!(names(&["job", "ls", "running", "+30"]), ["busy-40d"]);
+    assert_eq!(
+        env.run_with_stdin(&["job", "ls", "bogus"], None)
+            .status
+            .code(),
+        Some(2)
+    );
+
+    // Starting a job deletes what ended over 30 days ago. Live jobs stay.
+    let started = env.run_with_stdin(&["job", "run", "fresh", "grok", "go"], None);
+    assert!(started.status.success());
+    assert_eq!(
+        names(&["job", "ls", "+0"])
+            .into_iter()
+            .filter(|n| n != "fresh")
+            .collect::<Vec<_>>(),
+        ["busy-40d", "done-10m", "done-2d"]
+    );
+    let gone = env.run_with_stdin(&["job", "show", "done-40d"], None);
+    assert_eq!(gone.status.code(), Some(2));
+    supervisor.kill().unwrap();
+    supervisor.wait().unwrap();
+}
